@@ -2,10 +2,10 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageJson from "../../package.json";
-import { App, copyText, filterPlans, formatRelativeDate, resolvePlanPath, stripPlanFrontmatter, workflowState } from "./main";
+import { App, copyText, filterPlans, formatRelativeDate, initialSelection, resolvePlanPath, selectionHash, stripPlanFrontmatter, workflowState } from "./main";
 import { fetchAllPages } from "./pagination";
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.localStorage.clear(); window.history.replaceState(null, "", "/"); });
 
 describe("dashboard workflow", () => {
   it("resolves relative Markdown plan links across native path formats", () => {
@@ -292,4 +292,140 @@ describe("dashboard navigation", () => {
 
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("bootstrap"))).toBe(false);
   }, 300_000);
+});
+
+describe("dashboard selection persistence and live refresh", () => {
+  function makePlan(overrides = {}) {
+    return { id: "active-plan", projectId: "repo", projectName: "Repo", title: "Active plan", state: "open", priority: "P2", checklistDone: 1, checklistTotal: 2, agentSessions: [], relativeFile: "plans/active.md", absolutePath: "/tmp/plans/active.md", fingerprint: "fp", createdAt: "2026-09-01", updatedAt: "2026-09-01T06:00:00.000Z", ...overrides };
+  }
+  function dashboardFetch(getState) {
+    const calls = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const target = String(url);
+      const method = options.method || "GET";
+      calls.push({ url: target, method });
+      if (target.startsWith("/api/plan?")) return { ok: true, text: async () => "## Goal\n\nBody." };
+      if (target === "/api/refresh") {
+        const state = getState();
+        return state.failRefresh ? { ok: false, status: 503, json: async () => ({}) } : { ok: true, json: async () => ({}) };
+      }
+      if (target === "/api/overview") {
+        const state = getState();
+        if (state.failOverview) return { ok: false, status: 503, json: async () => ({}) };
+        return { ok: true, json: async () => state.overview };
+      }
+      const collection = new URL(target, "http://localhost").searchParams.get("name");
+      const state = getState();
+      const items = collection === "repositories"
+        ? [{ id: "repo", displayName: "Repo", available: true, counts: { open: state.plans.filter((item) => item.state === "open").length, closed: state.plans.filter((item) => item.state === "closed").length } }]
+        : collection === "openPlans" ? state.plans.filter((item) => item.state === "open") : state.plans.filter((item) => item.state === "closed");
+      return { ok: true, json: async () => ({ snapshotId: state.snapshotId, items, nextCursor: null }) };
+    });
+    return { fetchMock, calls };
+  }
+  function overviewFor(state) {
+    return { schemaVersion: 2, snapshotId: state.snapshotId, refreshedAt: state.refreshedAt, incomplete: false, nativeActions: state.nativeActions ?? true, health: { state: "healthy" }, summary: { projects: 1, open: state.plans.filter((item) => item.state === "open").length, closed: state.plans.filter((item) => item.state === "closed").length, invalid: 0 }, diagnostics: [] };
+  }
+  function stateWith({ plans = [makePlan()], snapshotId = "selection-snapshot", refreshedAt = new Date().toISOString(), nativeActions = true } = {}) {
+    const state = { plans, snapshotId, refreshedAt, nativeActions };
+    state.overview = overviewFor(state);
+    return state;
+  }
+
+  it("restores the saved view, project, search, and open plan from the URL and persists changes", async () => {
+    const state = stateWith();
+    const { fetchMock } = dashboardFetch(() => state);
+    vi.stubGlobal("fetch", fetchMock);
+    window.history.replaceState(null, "", "/#view=active&project=repo&q=plan&plan=active-plan");
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Active plan", level: 2 })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Active 1" })).toBeChecked();
+    expect(screen.getByRole("combobox", { name: "Project" })).toHaveValue("Repo");
+    expect(screen.getByRole("textbox", { name: "Search plans" })).toHaveValue("plan");
+    expect(JSON.parse(window.localStorage.getItem("planrock.dashboard.selection"))).toMatchObject({ view: "active", project: "repo", query: "plan", selectedId: "active-plan" });
+
+    fireEvent.click(screen.getByRole("radio", { name: "Closed 0" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search plans" }), { target: { value: "updated" } });
+    fireEvent.click(document.querySelector(".mantine-Drawer-close"));
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+      expect(params.get("view")).toBe("closed");
+      expect(params.get("q")).toBe("updated");
+      expect(params.get("plan")).toBeNull();
+    });
+
+    cleanup();
+    render(<App />);
+    expect(await screen.findByRole("radio", { name: "Closed 0" })).toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Search plans" })).toHaveValue("updated");
+    expect(screen.queryByRole("dialog", { name: "Plan details" })).toBeNull();
+  }, 120_000);
+
+  it("falls back to the locally saved selection when the URL has no selection state", async () => {
+    const state = stateWith();
+    const { fetchMock } = dashboardFetch(() => state);
+    vi.stubGlobal("fetch", fetchMock);
+    window.localStorage.setItem("planrock.dashboard.selection", JSON.stringify({ view: "closed", project: null, query: "saved query", selectedId: null }));
+    render(<App />);
+
+    expect(await screen.findByRole("radio", { name: "Closed 0" })).toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Search plans" })).toHaveValue("saved query");
+    expect(selectionHash({ view: "closed", project: null, query: "saved query", selectedId: null })).toBe("#view=closed&q=saved+query");
+    expect(initialSelection()).toMatchObject({ view: "closed", query: "saved query" });
+  }, 120_000);
+
+  it("reloads stale data and refreshes local data when the tab becomes visible again", async () => {
+    const oldRefreshedAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const freshRefreshedAt = new Date().toISOString();
+    let state = stateWith({ plans: [makePlan({ id: "live-plan", title: "Old title", relativeFile: "plans/live.md", absolutePath: "/tmp/plans/live.md" })], snapshotId: "live-1", refreshedAt: oldRefreshedAt });
+    const { fetchMock, calls } = dashboardFetch(() => state);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Old title" })).toBeInTheDocument();
+
+    state = stateWith({ plans: [makePlan({ id: "live-plan", title: "Fresh title", relativeFile: "plans/live.md", absolutePath: "/tmp/plans/live.md" })], snapshotId: "live-2", refreshedAt: freshRefreshedAt });
+    fireEvent(document, new Event("visibilitychange"));
+
+    await waitFor(() => expect(calls.some((call) => call.url === "/api/refresh" && call.method === "POST")).toBe(true));
+    expect(await screen.findByRole("heading", { name: "Fresh title" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Old title" })).toBeNull();
+    const overviewCalls = calls.map((call, index) => ({ ...call, index })).filter((call) => call.url === "/api/overview");
+    const refreshCall = calls.findIndex((call) => call.url === "/api/refresh");
+    expect(overviewCalls).toHaveLength(2);
+    expect(overviewCalls[0].index).toBeLessThan(refreshCall);
+    expect(refreshCall).toBeLessThan(overviewCalls[1].index);
+    expect(document.querySelector(".refresh-time time")).toHaveAttribute("dateTime", freshRefreshedAt);
+  }, 120_000);
+
+  it("reloads read-only remote viewers on return without requesting a server refresh", async () => {
+    const oldRefreshedAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    let state = stateWith({ plans: [makePlan({ id: "remote-plan", title: "Remote old", relativeFile: "plans/remote.md", absolutePath: "/tmp/plans/remote.md" })], snapshotId: "remote-1", refreshedAt: oldRefreshedAt, nativeActions: false });
+    const { fetchMock, calls } = dashboardFetch(() => state);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Remote old" })).toBeInTheDocument();
+
+    state = stateWith({ plans: [makePlan({ id: "remote-plan", title: "Remote fresh", relativeFile: "plans/remote.md", absolutePath: "/tmp/plans/remote.md" })], snapshotId: "remote-2", refreshedAt: new Date().toISOString(), nativeActions: false });
+    fireEvent(document, new Event("visibilitychange"));
+
+    expect(await screen.findByRole("heading", { name: "Remote fresh" })).toBeInTheDocument();
+    expect(calls.some((call) => call.url === "/api/refresh")).toBe(false);
+    expect(calls.filter((call) => call.url === "/api/overview")).toHaveLength(2);
+  }, 120_000);
+
+  it("keeps the last successful refresh timestamp and plan data when a background reload fails", async () => {
+    const refreshedAt = new Date(Date.now() - 60 * 1000).toISOString();
+    let state = stateWith({ plans: [makePlan({ id: "stable-plan", title: "Stable title", relativeFile: "plans/stable.md", absolutePath: "/tmp/plans/stable.md" })], snapshotId: "stable-1", refreshedAt });
+    const { fetchMock } = dashboardFetch(() => state);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Stable title" })).toBeInTheDocument();
+
+    state = { ...state, failOverview: true };
+    fireEvent(document, new Event("visibilitychange"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Planrock API returned 503");
+    expect(screen.getByRole("heading", { name: "Stable title" })).toBeInTheDocument();
+    expect(document.querySelector(".refresh-time time")).toHaveAttribute("dateTime", refreshedAt);
+  }, 120_000);
 });

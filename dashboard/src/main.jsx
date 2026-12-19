@@ -92,6 +92,12 @@ function RelativeTime({ label, value, className = "" }) {
 
 function RefreshedTime({ value }) {
   const [expanded, setExpanded] = useState(false);
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!value) return undefined;
+    const interval = window.setInterval(() => setTick((tick) => tick + 1), 30_000);
+    return () => window.clearInterval(interval);
+  }, [value]);
   if (!value) return null;
   const full = formatFullDate(value);
   const displayed = expanded ? full : `Refreshed ${formatRelativeDate(value)}`;
@@ -351,14 +357,76 @@ function ScanHistory({ opened, onClose, overview, healthState, refresh, refreshi
   return <Drawer opened={opened} onClose={onClose} title="Scan history" position="right" size="lg"><Stack gap="lg"><Group justify="space-between" align="center"><HealthBadge state={healthState} /><div className="refresh-control" title={!refreshAvailable ? "Refresh is available on the Planrock host machine only" : undefined}><Button className={`refresh-button ${refreshing ? "refreshing" : ""}`} variant="default" miw={112} disabled={refreshing || !refreshAvailable} aria-busy={refreshing} onClick={refresh}>Refresh</Button></div></Group>{error && <Paper role="alert" className="alert" withBorder>{error}</Paper>}{scan && <Paper className="scan-summary" withBorder p="md"><Group justify="space-between" gap="md"><Text size="sm"><strong>Latest scan:</strong> {scan.outcome}</Text><Text size="sm" c="dimmed">{scan.durationMs} ms · {scan.trigger}</Text></Group></Paper>}{!scan && <Paper className="health-empty" withBorder><Text c="dimmed">{healthState === "loading" ? "Scan history is loading." : "Latest scan is unavailable."}</Text></Paper>}{scan && !hasIssues && <Paper className="health-empty" withBorder><Text c="dimmed">No issues in the latest scan.</Text></Paper>}{invalidPlans.length > 0 && <section aria-labelledby="invalid-plans-heading"><Text id="invalid-plans-heading" className="section-kicker" component="h2" mb="sm">Invalid plans</Text><Stack gap="sm">{invalidPlans.map((plan, index) => (plan.diagnostics?.length ? plan.diagnostics : [{ code: "PLAN_INVALID", severity: "error", message: "Plan is invalid" }]).map((item, itemIndex) => <DiagnosticItem key={`invalid-${index}-${itemIndex}`} item={{ ...item, project: item.project || plan.project, relativeFile: item.relativeFile || plan.relativeFile }} scanTime={scan.finishedAt} />))}</Stack></section>}{diagnostics.length > 0 && <section aria-labelledby="scan-diagnostics-heading"><Text id="scan-diagnostics-heading" className="section-kicker" component="h2" mb="sm">Scan diagnostics</Text><Stack gap="sm">{diagnostics.map((item, index) => <DiagnosticItem key={`${item.code}-${index}`} item={item} scanTime={scan?.finishedAt || overview.refreshedAt} />)}</Stack></section>}</Stack></Drawer>;
 }
 
+const SELECTION_STORAGE_KEY = "planrock.dashboard.selection";
+const SELECTION_VIEWS = new Set(["all", "pending", "active", "open", "closed"]);
+const DEFAULT_VIEW = "open";
+const AUTO_RELOAD_INTERVAL_MS = 60_000;
+const RESUME_REFRESH_AFTER_MS = 5 * 60_000;
+
+function selectionText(value, maxLength) {
+  return typeof value === "string" ? value.slice(0, maxLength) : "";
+}
+
+function normalizeSelection(value) {
+  return {
+    view: SELECTION_VIEWS.has(value?.view) ? value.view : DEFAULT_VIEW,
+    project: selectionText(value?.project, 256) || null,
+    query: selectionText(value?.query, 1024),
+    selectedId: selectionText(value?.selectedId, 512) || null,
+  };
+}
+
+function readStoredSelection() {
+  try {
+    const raw = window.localStorage.getItem(SELECTION_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function readHashSelection() {
+  const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  if (!["view", "project", "q", "plan"].some((key) => params.has(key))) return null;
+  return { view: params.get("view"), project: params.get("project"), query: params.get("q"), selectedId: params.get("plan") };
+}
+
+export function initialSelection() {
+  return normalizeSelection(readHashSelection() || readStoredSelection());
+}
+
+export function selectionHash(selection) {
+  const params = new URLSearchParams();
+  if (selection.view !== DEFAULT_VIEW) params.set("view", selection.view);
+  if (selection.project) params.set("project", selection.project);
+  if (selection.query) params.set("q", selection.query);
+  if (selection.selectedId) params.set("plan", selection.selectedId);
+  const value = params.toString();
+  return value ? `#${value}` : "";
+}
+
+function persistSelection(selection) {
+  try {
+    window.localStorage.setItem(SELECTION_STORAGE_KEY, JSON.stringify(selection));
+  } catch {}
+  const nextUrl = `${window.location.pathname}${window.location.search}${selectionHash(selection)}`;
+  const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (nextUrl !== currentUrl) {
+    try {
+      window.history.replaceState(window.history.state, "", nextUrl);
+    } catch {}
+  }
+}
+
 export function App() {
+  const initialSelectionState = useMemo(initialSelection, []);
   const [overview, setOverview] = useState(null);
   const [allPlans, setAllPlans] = useState([]);
   const [repositories, setRepositories] = useState([]);
-  const [query, setQuery] = useState("");
-  const [view, setView] = useState("open");
-  const [project, setProject] = useState(null);
-  const [selectedId, setSelectedId] = useState(null);
+  const [query, setQuery] = useState(initialSelectionState.query);
+  const [view, setView] = useState(initialSelectionState.view);
+  const [project, setProject] = useState(initialSelectionState.project);
+  const [selectedId, setSelectedId] = useState(initialSelectionState.selectedId);
   const [scanHistoryOpen, setScanHistoryOpen] = useState(false);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -366,6 +434,12 @@ export function App() {
   const overlayTrigger = useRef(null);
   const healthTrigger = useRef(null);
   const loadGeneration = useRef(0);
+  const overviewRef = useRef(null);
+  const refreshingRef = useRef(false);
+  const lastRevalidate = useRef(0);
+
+  useEffect(() => { overviewRef.current = overview; }, [overview]);
+  useEffect(() => { persistSelection({ view, project, query, selectedId }); }, [view, project, query, selectedId]);
 
   async function load() {
     const generation = loadGeneration.current + 1; loadGeneration.current = generation;
@@ -375,7 +449,8 @@ export function App() {
         const fetchPage = async (collection, cursor, limit) => { const page = await api(`/api/collection?name=${encodeURIComponent(collection)}&limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`); if (page.snapshotId !== next.snapshotId) { const error = new Error("Planrock snapshot changed while loading"); error.code = "SNAPSHOT_MISMATCH"; throw error; } return page; };
         const [open, closed, projects] = await Promise.all([fetchAllPages(fetchPage, "openPlans"), fetchAllPages(fetchPage, "closedPlans"), fetchAllPages(fetchPage, "repositories")]);
         if (generation !== loadGeneration.current) return;
-        setOverview(next); setAllPlans([...open, ...closed]); setRepositories(projects); return;
+        overviewRef.current = next;
+        setOverview(next); setAllPlans([...open, ...closed]); setRepositories(projects); setError(""); setRefreshFailed(false); return;
       } catch (reason) {
         if (generation !== loadGeneration.current) return;
         if (attempt < 2 && (reason.code === "SNAPSHOT_MISMATCH" || reason.status === 409)) continue;
@@ -386,14 +461,48 @@ export function App() {
 
   useEffect(() => { load().catch((reason) => setError(reason.message)); }, []);
 
+  useEffect(() => {
+    async function revalidate() {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastRevalidate.current < 1000) return;
+      lastRevalidate.current = now;
+      try {
+        const current = overviewRef.current;
+        const refreshed = parseTimestamp(current?.refreshedAt);
+        const stale = !refreshed || now - refreshed.valueOf() >= RESUME_REFRESH_AFTER_MS;
+        if (stale && current?.nativeActions === true && !refreshingRef.current) {
+          try { await api("/api/refresh", { method: "POST", body: "{}" }); } catch {}
+        }
+        await load();
+      } catch (reason) {
+        setError(reason.message);
+      }
+    }
+    const onVisibilityChange = () => { if (document.visibilityState === "visible") void revalidate(); };
+    const onFocus = () => void revalidate();
+    const onPageShow = () => void revalidate();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pageshow", onPageShow);
+    const interval = window.setInterval(() => { if (document.visibilityState === "visible") void revalidate(); }, AUTO_RELOAD_INTERVAL_MS);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pageshow", onPageShow);
+      window.clearInterval(interval);
+    };
+  }, []);
+
   const projectOptions = useMemo(() => repositories.map((repository) => ({ value: repository.id, label: repository.displayName, openCount: repository.counts.open })), [repositories]);
-  useEffect(() => { if (project && !projectOptions.some((option) => option.value === project)) setProject(null); }, [project, projectOptions]);
+  useEffect(() => { if (overview && project && !projectOptions.some((option) => option.value === project)) setProject(null); }, [overview, project, projectOptions]);
 
   const filtered = useMemo(() => filterPlans(allPlans, { view, project, query }), [allPlans, view, project, query]);
   const viewOptions = useMemo(() => [["all", "All"], ["pending", "Pending"], ["active", "Active"], ["open", "Open"], ["closed", "Closed"]].map(([value, label]) => ({ value, label: `${label} ${filterPlans(allPlans, { view: value, project, query }).length}` })), [allPlans, project, query]);
   const selected = useMemo(() => selectedId ? allPlans.find((plan) => plan.id === selectedId) || null : null, [allPlans, selectedId]);
+  useEffect(() => { if (overview && selectedId && !selected) setSelectedId(null); }, [overview, selected, selectedId]);
 
-  async function refresh() { const startedAt = Date.now(); try { setRefreshing(true); setRefreshFailed(false); setError(""); await api("/api/refresh", { method: "POST", body: "{}" }); await load(); } catch (reason) { setRefreshFailed(true); setError(reason.message); } finally { const remaining = Math.max(0, 800 - (Date.now() - startedAt)); if (remaining) await new Promise((resolve) => setTimeout(resolve, remaining)); setRefreshing(false); } }
+  async function refresh() { const startedAt = Date.now(); try { refreshingRef.current = true; setRefreshing(true); setRefreshFailed(false); setError(""); await api("/api/refresh", { method: "POST", body: "{}" }); await load(); } catch (reason) { setRefreshFailed(true); setError(reason.message); } finally { refreshingRef.current = false; const remaining = Math.max(0, 800 - (Date.now() - startedAt)); if (remaining) await new Promise((resolve) => setTimeout(resolve, remaining)); setRefreshing(false); } }
   function restoreOverlayFocus() { requestAnimationFrame(() => overlayTrigger.current?.focus()); }
   function closePlan() { setSelectedId(null); restoreOverlayFocus(); }
   function closeScanHistory() { setScanHistoryOpen(false); requestAnimationFrame(() => healthTrigger.current?.focus()); }
